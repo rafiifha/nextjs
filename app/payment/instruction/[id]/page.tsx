@@ -25,8 +25,13 @@ export default function PaymentInstructionPage() {
   const fetchOrder = useCallback(async () => {
     try {
       const res = await fetch(`/api/pesanan/${params.id}?t=${Date.now()}`, {
-        cache: 'no-store'
+        cache: 'no-store',
+        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
       });
+      if (res.status === 401) {
+        router.push(`/login?redirect=/payment/instruction/${params.id}`);
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         setOrder(data);
@@ -55,7 +60,7 @@ export default function PaymentInstructionPage() {
     } finally {
       setLoading(false);
     }
-  }, [params.id]);
+  }, [params.id, router]);
 
   // Initial fetch
   useEffect(() => {

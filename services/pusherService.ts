@@ -21,8 +21,8 @@ export async function triggerOrderEvent(event: 'order-created' | 'order-updated'
     // Memicu trigger event ke channel bernama 'orders'
     await pusher.trigger('orders', event, data);
   } catch (error) {
+    // Tidak dilempar ulang: pesanan sudah tersimpan, jadi gangguan notifikasi tidak boleh membuatnya terlihat gagal
     console.error('Pusher error:', error);
-    throw error;
   }
 }
 

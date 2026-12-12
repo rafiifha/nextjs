@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { triggerOrderEvent } from '@/services/pusherService';
 import { sendReceiptEmail } from '@/services/emailService';
+import { denyUnless, STAFF } from '@/lib/access';
 
 // Endpoint to manually mark order as paid (stock already reserved at order creation)
 // Used as fallback when Pakasir callback is not received
@@ -9,6 +10,9 @@ export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const denied = await denyUnless(request, STAFF);
+  if (denied) return denied;
+
   try {
     const { id } = await params;
     const orderId = parseInt(id);
@@ -63,9 +67,17 @@ export async function POST(
       );
     }
 
+    // Pesanan yang sudah diproses, dikirim, atau selesai tidak boleh mundur menjadi 'paid'
+    if (order.status !== 'pending') {
+      return NextResponse.json(
+        { error: 'Hanya pesanan yang menunggu pembayaran yang bisa ditandai lunas' },
+        { status: 400 }
+      );
+    }
+
     // Stok sudah di-reserve saat order dibuat, langsung update status ke paid
     const updatedOrder = await prisma.order.update({
-      where: { id: orderId },
+      where: { id: orderId, status: 'pending' },
       data: { status: 'paid' },
       include: {
         items: {

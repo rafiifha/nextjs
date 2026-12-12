@@ -2,6 +2,8 @@ import { prisma } from '@/lib/db';
 import { env } from '@/lib/env';
 import { triggerOrderEvent } from '@/services/pusherService';
 import { sendReceiptEmail } from '@/services/emailService';
+import { pakasirService } from '@/services/pakasirService';
+import { reserveStock } from '@/lib/stock';
 
 /**
  * Service untuk memproses konfirmasi pembayaran dan integrasi dengan Payment Gateway (Pakasir).
@@ -29,6 +31,10 @@ export class PaymentService {
     }
 
     // 3. Normalisasi ID Pesanan: Mengambil angka ID database murni (contoh: mengambil angka "123" dari format string "INV-123")
+    if (typeof order_id !== 'string') {
+      throw new Error('Format order_id tidak valid');
+    }
+
     let numericId = 0;
     if (order_id.startsWith('INV-')) {
       numericId = parseInt(order_id.substring(4), 10);
@@ -54,18 +60,64 @@ export class PaymentService {
       throw new Error('Pesanan tidak ditemukan');
     }
 
-    // 5. Idempotensi: Cegah pemrosesan ulang jika pesanan di database sudah berstatus 'paid' (lunas)
-    if (order.status === 'paid') {
-      console.log(`Pesanan ${numericId} sudah berstatus paid, skip update.`);
-      return { success: true, message: 'Pesanan sudah dibayar' };
+    // 5. Cocokkan nominal dengan pesanan di database
+    if (Number(amount) !== order.totalHarga) {
+      console.warn(`Webhook ditolak: nominal pesanan ${numericId} tidak cocok`, { received: amount, expected: order.totalHarga });
+      throw new Error('Nominal pembayaran tidak cocok');
     }
 
-    console.log(`Verifikasi amount: webhook=${amount}, db=${order.totalHarga + (order.shippingFee || 0)}`);
+    // 6. Konfirmasi langsung ke server Pakasir. Isi webhook bisa dipalsukan siapa pun yang tahu URL-nya,
+    // jadi pesanan hanya dianggap lunas jika Pakasir sendiri menyatakan transaksinya selesai.
+    const invoiceId = `INV-${numericId}`;
+    let transaction: any;
+    try {
+      const detail = await pakasirService.getTransactionDetail(invoiceId, order.totalHarga);
+      transaction = detail?.transaction;
+    } catch (err) {
+      console.error(`Gagal mengonfirmasi pembayaran ${invoiceId} ke Pakasir:`, err);
+      throw new Error('Gagal mengonfirmasi pembayaran ke Pakasir');
+    }
 
-    // 6. Update Status Lunas: Mengubah status pesanan di database menjadi 'paid' (Sudah Dibayar)
-    const updatedOrder = await prisma.order.update({
-      where: { id: numericId },
+    if (
+      transaction?.status !== 'completed' ||
+      transaction.order_id !== invoiceId ||
+      Number(transaction.amount) !== order.totalHarga
+    ) {
+      console.warn(`Webhook ditolak: Pakasir belum menyatakan ${invoiceId} lunas`);
+      throw new Error('Pembayaran belum dikonfirmasi Pakasir');
+    }
+
+    // 7. Update Status Lunas. Hanya pesanan 'pending' atau 'expired' yang boleh menjadi 'paid', sehingga
+    // notifikasi yang dikirim ulang tidak memundurkan pesanan yang sudah diproses, dikirim, atau dibatalkan.
+    const { count: paidFromPending } = await prisma.order.updateMany({
+      where: { id: numericId, status: 'pending' },
       data: { status: 'paid' },
+    });
+
+    if (paidFromPending === 0) {
+      const { count: paidFromExpired } = await prisma.order.updateMany({
+        where: { id: numericId, status: 'expired' },
+        data: { status: 'paid' },
+      });
+
+      if (paidFromExpired === 0) {
+        if (order.status === 'cancelled') {
+          console.error(`⚠️ Pesanan ${numericId} sudah dibatalkan tetapi pembayarannya masuk. Perlu dicek manual (refund).`);
+        }
+        return { success: true, message: 'Pesanan sudah diproses sebelumnya' };
+      }
+
+      // Stok pesanan expired sudah dikembalikan, jadi dipotong lagi. Uang pembeli sudah masuk, jadi pesanan
+      // tetap lunas walaupun stok keburu habis; admin yang harus menindaklanjuti.
+      try {
+        await prisma.$transaction((tx) => reserveStock(tx, order.items));
+      } catch (err: any) {
+        console.error(`⚠️ Pesanan ${numericId} lunas setelah expired, tetapi stok gagal dipotong. Perlu dicek manual:`, err.details ?? err);
+      }
+    }
+
+    const updatedOrder = await prisma.order.findUniqueOrThrow({
+      where: { id: numericId },
       include: {
         items: {
           include: { product: true },
@@ -77,14 +129,14 @@ export class PaymentService {
     // Catatan Skripsi: Stok barang sudah dipotong saat pesanan pertama kali dibuat (checkout/createOrder),
     // sehingga tidak perlu dipotong lagi di sini untuk menghindari pengurangan stok ganda.
 
-    // 7. Update Real-time: Memicu event WebSocket Pusher agar antarmuka admin/kasir langsung terupdate otomatis
+    // 8. Update Real-time: Memicu event WebSocket Pusher agar antarmuka admin/kasir langsung terupdate otomatis
     try {
       await triggerOrderEvent('order-updated', updatedOrder);
     } catch (pusherErr) {
       console.error('Pusher error:', pusherErr);
     }
 
-    // 8. Kirim Struk Belanja via Gmail: Mengirimkan struk pembelian otomatis ke Gmail customer
+    // 9. Kirim Struk Belanja via Gmail: Mengirimkan struk pembelian otomatis ke Gmail customer
     (async () => {
       try {
         const customerUser = order.userId

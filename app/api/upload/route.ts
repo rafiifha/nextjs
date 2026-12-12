@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { put } from '@vercel/blob';
 import { writeFile, mkdir } from 'fs/promises';
 import path from 'path';
+import { denyUnless } from '@/lib/access';
 
 /**
  * API Upload Handler (Vercel Blob Storage).
@@ -9,10 +10,18 @@ import path from 'path';
  * Dilengkapi fallback penyimpanan lokal saat pengembangan di local environment.
  */
 export async function POST(request: NextRequest) {
+  const denied = await denyUnless(request, ['admin', 'kurir']);
+  if (denied) return denied;
+
   try {
     const formData = await request.formData();
     const file = formData.get('file') as File | null;
     const folder = (formData.get('folder') as string) || 'proof-of-delivery';
+
+    // Nama folder ikut membentuk lokasi file, jadi karakter seperti '../' tidak boleh lolos
+    if (!/^[a-z0-9-]+$/i.test(folder)) {
+      return NextResponse.json({ error: 'Nama folder tidak valid' }, { status: 400 });
+    }
 
     if (!file) {
       return NextResponse.json({ error: 'File tidak ditemukan' }, { status: 400 });

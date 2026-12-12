@@ -2,6 +2,16 @@ import { NextRequest, NextResponse } from 'next/server';
 import { AuthService } from '../services/AuthService';
 
 /**
+ * Memastikan semua input berupa teks. Tanpa ini, objek seperti { "in": [...] } diteruskan ke Prisma sebagai
+ * filter, sehingga OTP milik satu akun bisa dipakai untuk mereset password akun lain.
+ */
+function hasNonText(...values: unknown[]) {
+  return values.some((value) => value !== undefined && value !== null && typeof value !== 'string');
+}
+
+const invalidFormat = () => NextResponse.json({ error: 'Format data tidak valid' }, { status: 400 });
+
+/**
  * Controller untuk menangani proses Otentikasi.
  * Berfungsi menerima request terkait login, register, pengiriman OTP, verifikasi OTP, dan lupa password.
  */
@@ -23,6 +33,7 @@ export class AuthController {
     try {
       // Membaca body request JSON (email, phone, password)
       const body = await request.json();
+      if (hasNonText(body.email, body.phone, body.password)) return invalidFormat();
       // Memproses login melalui AuthService
       const result = await this.authService.login(body);
       return NextResponse.json(result);
@@ -63,6 +74,7 @@ export class AuthController {
   async register(request: NextRequest) {
     try {
       const body = await request.json();
+      if (hasNonText(body.name, body.email, body.phone, body.password)) return invalidFormat();
       // Memproses registrasi melalui AuthService
       const result = await this.authService.register(body);
       return NextResponse.json(result);
@@ -93,6 +105,7 @@ export class AuthController {
   async sendOtp(request: NextRequest) {
     try {
       const { phone, email, type } = await request.json();
+      if (hasNonText(phone, email, type)) return invalidFormat();
       const identifier = email || phone;
       // Memproses pengiriman OTP melalui AuthService
       const result = await this.authService.sendOtp(identifier, type, email);
@@ -112,6 +125,7 @@ export class AuthController {
   async verifyOtp(request: NextRequest) {
     try {
       const { phone, email, code, type } = await request.json();
+      if (hasNonText(phone, email, code, type)) return invalidFormat();
       const identifier = email || phone;
       // Memverifikasi kode OTP melalui AuthService
       const result = await this.authService.verifyOtp(identifier, code, type);
@@ -131,6 +145,7 @@ export class AuthController {
   async forgotPassword(request: NextRequest) {
     try {
       const { identifier, newPassword } = await request.json();
+      if (hasNonText(identifier, newPassword)) return invalidFormat();
       // Memproses reset password setelah verifikasi OTP sukses
       const result = await this.authService.forgotPassword(identifier, newPassword);
       return NextResponse.json(result);

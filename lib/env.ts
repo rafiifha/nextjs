@@ -11,6 +11,7 @@ export const env = {
   // GMAIL SMTP Configuration
   GMAIL_USER: process.env.GMAIL_USER || '',
   GMAIL_APP_PASSWORD: process.env.GMAIL_APP_PASSWORD || '',
-  JWT_SECRET: process.env.JWT_SECRET || 'your-secret-key-change-in-production',
+  // Sengaja tanpa nilai cadangan: kunci yang tertulis di kode publik bisa dipakai siapa pun membuat token admin.
+  JWT_SECRET: process.env.JWT_SECRET,
 };
 

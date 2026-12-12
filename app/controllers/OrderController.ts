@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { OrderService } from '../services/OrderService';
-import { verifyToken } from '@/lib/auth';
+import { forbidden, getActiveUser, STAFF, unauthorized } from '@/lib/access';
 
 /**
  * Controller untuk mengelola pesanan (order).
@@ -23,17 +23,12 @@ export class OrderController {
    */
   async getOrders(request: NextRequest) {
     try {
-      // 1. Secara otomatis memproses pembatalan pesanan yang telah kadaluarsa (belum dibayar) sebelum mengambil data pesanan terbaru
-      await this.orderService.checkExpiredOrders();
+      // 1. Mengidentifikasi pengguna. Tanpa login, data pesanan tidak boleh terlihat sama sekali.
+      const user = await getActiveUser(request);
+      if (!user) return unauthorized();
 
-      // 2. Membaca token Authorization dari header request untuk mengidentifikasi pengguna
-      const authHeader = request.headers.get('Authorization');
-      const token = authHeader?.replace('Bearer ', '');
-      
-      let userPayload = null;
-      if (token) {
-        userPayload = verifyToken(token);
-      }
+      // 2. Secara otomatis memproses pembatalan pesanan yang telah kadaluarsa (belum dibayar) sebelum mengambil data pesanan terbaru
+      await this.orderService.checkExpiredOrders();
 
       // 3. Membaca parameter query URL (page, limit, search, status)
       const { searchParams } = new URL(request.url);
@@ -41,13 +36,13 @@ export class OrderController {
       const limitParam = searchParams.get('limit');
 
       // 4. Logika pemisahan hak akses:
-      // Jika pengguna adalah Customer (bukan admin), kembalikan riwayat pesanan miliknya sendiri
-      if (userPayload && userPayload.role !== 'admin') {
+      // Selain admin dan kasir, kembalikan riwayat pesanan miliknya sendiri
+      if (!STAFF.includes(user.role)) {
         if (pageParam) {
           // Mengambil pesanan berpaginasi untuk customer
           const page = Math.max(1, parseInt(pageParam) || 1);
           const limit = Math.max(1, Math.min(100, parseInt(limitParam || '10') || 10));
-          const result = await this.orderService.getOrdersByCustomerPaginated(userPayload.userId, page, limit);
+          const result = await this.orderService.getOrdersByCustomerPaginated(user.id, page, limit);
           return NextResponse.json({
             data: result.data,
             total: result.total,
@@ -56,11 +51,11 @@ export class OrderController {
           });
         }
         // Mengambil seluruh pesanan milik customer tanpa paginasi (fallback/riwayat sederhana)
-        const orders = await this.orderService.getOrdersByCustomer(userPayload.userId);
+        const orders = await this.orderService.getOrdersByCustomer(user.id);
         return NextResponse.json(orders);
       }
 
-      // Jika pengguna adalah Admin, kembalikan semua data pesanan yang masuk di sistem
+      // Admin dan kasir: kembalikan semua data pesanan yang masuk di sistem
       const page = parseInt(searchParams.get('page') || '1');
       const limit = parseInt(searchParams.get('limit') || '10');
       const search = searchParams.get('search') || '';
@@ -86,6 +81,9 @@ export class OrderController {
    */
   async getOrderById(request: NextRequest, { params }: { params: Promise<{ id: string }> | { id: string } }) {
     try {
+      const user = await getActiveUser(request);
+      if (!user) return unauthorized();
+
       // Membersihkan pesanan expired terlebih dahulu
       await this.orderService.checkExpiredOrders();
       const resolvedParams = params instanceof Promise ? await params : params;
@@ -97,6 +95,10 @@ export class OrderController {
 
       // Memanggil service untuk mengambil data pesanan berdasarkan ID
       const order = await this.orderService.getOrderById(id);
+
+      // ID pesanan berurutan dan mudah ditebak, jadi pelanggan hanya boleh melihat pesanannya sendiri
+      if (!STAFF.includes(user.role) && order.userId !== user.id) return forbidden();
+
       return NextResponse.json(order);
     } catch (error: any) {
       console.error('Get order error:', error);
@@ -115,15 +117,10 @@ export class OrderController {
     try {
       const body = await request.json();
       
-      // Mengambil userId dari token JWT yang dikirimkan di header Authorization
-      const authHeader = request.headers.get('Authorization');
-      const token = authHeader?.replace('Bearer ', '');
-      if (token) {
-        const userPayload = verifyToken(token);
-        if (userPayload) {
-          body.userId = userPayload.userId;
-        }
-      }
+      // Pemilik pesanan selalu diambil dari token, bukan dari body yang bisa diisi ID orang lain
+      const user = await getActiveUser(request);
+      if (!user) return unauthorized();
+      body.userId = user.id;
       
       // Memanggil service untuk memproses pembuatan pesanan baru
       const order = await this.orderService.createOrder(body);
@@ -134,6 +131,10 @@ export class OrderController {
       if (
         error.message === 'Data pelanggan dan items harus diisi' || 
         error.message === 'Pesanan antar wajib menggunakan pembayaran non-tunai' ||
+        error.message === 'Jumlah barang tidak valid' ||
+        error.message === 'Harga produk belum tersedia' ||
+        error.message === 'Koordinat tidak valid' ||
+        error.message === 'Lokasi di luar jangkauan pengiriman (maksimal 10 km)' ||
         error.message === 'Pemesanan dengan pembayaran tunai tidak dapat dilakukan karena batas waktu bayar melewati jam tutup toko (18:00)'
       ) {
         return NextResponse.json({ error: error.message }, { status: 400 });

@@ -129,6 +129,7 @@ export default function ManajemenProdukPage() {
     try {
       const res = await fetch('/api/upload', {
         method: 'POST',
+        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` },
         body: data,
       });
 
@@ -188,7 +189,7 @@ export default function ManajemenProdukPage() {
         console.log('Updating product with ID:', editingProduct.id);
         const res = await fetch(`/api/produk/${editingProduct.id}`, {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
           body: JSON.stringify(productData),
         });
 
@@ -204,7 +205,7 @@ export default function ManajemenProdukPage() {
       } else {
         const res = await fetch('/api/produk', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
           body: JSON.stringify(productData),
         });
 
@@ -252,6 +253,7 @@ export default function ManajemenProdukPage() {
           try {
             const res = await fetch(`/api/produk/${id}`, {
               method: 'DELETE',
+              headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` },
             });
 
             if (res.ok) {

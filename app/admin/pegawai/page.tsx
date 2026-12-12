@@ -53,7 +53,7 @@ export default function PegawaiPage() {
     try {
       const [cashierRes, courierRes] = await Promise.all([
         fetch('/api/auth/employees', { headers: { Authorization: `Bearer ${token}` } }),
-        fetch('/api/delivery/couriers?all=true'),
+        fetch('/api/delivery/couriers?all=true', { headers: { Authorization: `Bearer ${token}` } }),
       ]);
 
       if (cashierRes.ok) setCashiers(await cashierRes.json());
@@ -154,7 +154,7 @@ export default function PegawaiPage() {
     try {
       const res = await fetch('/api/delivery/couriers', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
         body: JSON.stringify(courierForm),
       });
       if (!res.ok) throw new Error((await res.json()).error || 'Gagal tambah kurir');
@@ -173,7 +173,7 @@ export default function PegawaiPage() {
     try {
       const res = await fetch(`/api/delivery/couriers/${id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
         body: JSON.stringify({ isActive: activate }),
       });
       if (!res.ok) {

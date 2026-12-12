@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { ADMIN, denyUnless } from '@/lib/access';
 import { UserService } from '@/app/services/UserService';
 
 const userService = new UserService();
@@ -7,6 +8,9 @@ export async function PUT(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const denied = await denyUnless(request, ADMIN);
+  if (denied) return denied;
+
   try {
     const { id } = await params;
     const body = await request.json();
@@ -40,9 +44,12 @@ export async function PUT(
 }
 
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const denied = await denyUnless(request, ADMIN);
+  if (denied) return denied;
+
   try {
     const { id } = await params;
     const courier = await userService.toggleCourierActive(Number(id), false);

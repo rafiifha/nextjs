@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { formatRupiah } from '@/lib/utils';
+import { filterByDate, filterSold, localDateKey } from '@/lib/sales-report';
 import { toast } from 'sonner';
 import { Download, Calendar, TrendingUp, Package, DollarSign, ShoppingCart, Loader2 } from 'lucide-react';
 import { LineChart, Line, BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
@@ -34,8 +35,8 @@ export default function LaporanPenjualan() {
     const start = new Date();
     start.setDate(start.getDate() - 30);
     
-    setEndDate(end.toISOString().split('T')[0]);
-    setStartDate(start.toISOString().split('T')[0]);
+    setEndDate(localDateKey(end));
+    setStartDate(localDateKey(start));
     
     fetchOrders();
   }, []);
@@ -77,28 +78,23 @@ export default function LaporanPenjualan() {
 
   console.log('--- LaporanPenjualan Render ---', { ordersCount: orders.length, startDate, endDate });
 
-  const filteredOrders = orders.filter((order) => {
-    if (!startDate || !endDate) return true;
-    const orderDate = new Date(order.createdAt);
-    const start = new Date(startDate);
-    const end = new Date(endDate);
-    end.setHours(23, 59, 59);
-    return orderDate >= start && orderDate <= end;
-  });
+  const filteredOrders = filterByDate(orders, startDate, endDate);
+  // Semua angka penjualan (kartu, grafik, produk terlaris, Excel) hanya menghitung pesanan yang sudah dibayar
+  const soldOrders = filterSold(filteredOrders);
 
   // Calculate statistics
   const stats = {
-    totalRevenue: filteredOrders.reduce((sum, o) => sum + o.totalHarga, 0),
-    totalOrders: filteredOrders.length,
-    itemsSold: filteredOrders.reduce((sum, o) => sum + o.items.reduce((s, i) => s + i.quantity, 0), 0),
-    averageOrderValue: filteredOrders.length > 0 
-      ? filteredOrders.reduce((sum, o) => sum + o.totalHarga, 0) / filteredOrders.length 
+    totalRevenue: soldOrders.reduce((sum, o) => sum + o.totalHarga, 0),
+    totalOrders: soldOrders.length,
+    itemsSold: soldOrders.reduce((sum, o) => sum + o.items.reduce((s, i) => s + i.quantity, 0), 0),
+    averageOrderValue: soldOrders.length > 0 
+      ? soldOrders.reduce((sum, o) => sum + o.totalHarga, 0) / soldOrders.length 
       : 0,
   };
 
   // Daily sales data
-  const dailySales = filteredOrders.reduce((acc: any, order) => {
-    const dateKey = new Date(order.createdAt).toISOString().split('T')[0];
+  const dailySales = soldOrders.reduce((acc: any, order) => {
+    const dateKey = localDateKey(order.createdAt);
     const dateDisplay = new Date(order.createdAt).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
     if (!acc[dateKey]) {
       acc[dateKey] = { dateKey, date: dateDisplay, revenue: 0, orders: 0 };
@@ -124,7 +120,7 @@ export default function LaporanPenjualan() {
   }));
 
   // Top products
-  const productSales = filteredOrders.reduce((acc: any, order) => {
+  const productSales = soldOrders.reduce((acc: any, order) => {
     order.items.forEach((item) => {
       const productName = item.product.name;
       if (!acc[productName]) {
@@ -172,11 +168,8 @@ export default function LaporanPenjualan() {
     headerRow.alignment = { horizontal: 'center', vertical: 'middle' };
     headerRow.height = 28;
 
-    // Only include paid (successful) orders
-    const paidOrders = filteredOrders.filter((order) => order.status === 'paid');
-
     // Add data rows
-    paidOrders.forEach((order, index) => {
+    soldOrders.forEach((order, index) => {
       const row = worksheet.addRow({
         no: index + 1,
         id: order.id,
@@ -210,7 +203,7 @@ export default function LaporanPenjualan() {
     });
 
     // Add summary row
-    const paidTotal = paidOrders.reduce((sum, o) => sum + o.totalHarga, 0);
+    const paidTotal = soldOrders.reduce((sum, o) => sum + o.totalHarga, 0);
     const summaryRow = worksheet.addRow({
       no: '',
       id: '',
@@ -229,7 +222,7 @@ export default function LaporanPenjualan() {
     };
 
     // Add borders to all data cells
-    const totalRows = paidOrders.length + 2; // header + data + summary
+    const totalRows = soldOrders.length + 2; // header + data + summary
     for (let rowIdx = 1; rowIdx <= totalRows; rowIdx++) {
       const row = worksheet.getRow(rowIdx);
       row.eachCell({ includeEmpty: true }, (cell) => {
@@ -250,7 +243,7 @@ export default function LaporanPenjualan() {
     const link = document.createElement('a');
     const url = URL.createObjectURL(blob);
     link.setAttribute('href', url);
-    link.setAttribute('download', `laporan-penjualan-${new Date().toISOString().split('T')[0]}.xlsx`);
+    link.setAttribute('download', `laporan-penjualan-${localDateKey(new Date())}.xlsx`);
     link.style.visibility = 'hidden';
     document.body.appendChild(link);
     link.click();
@@ -340,7 +333,7 @@ export default function LaporanPenjualan() {
           <CardContent className="pt-6">
             <div className="flex items-center justify-between">
               <div>
-                <p className="text-sm text-gray-600 mb-1">Total Pesanan</p>
+                <p className="text-sm text-gray-600 mb-1">Pesanan Terbayar</p>
                 <p className="text-2xl font-bold text-gray-900">{stats.totalOrders}</p>
               </div>
               <ShoppingCart className="h-8 w-8 text-blue-600" />

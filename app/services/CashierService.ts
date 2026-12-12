@@ -2,6 +2,7 @@ import { prisma } from '@/lib/db';
 import { triggerOrderEvent } from '@/services/pusherService';
 import { pakasirService } from '@/services/pakasirService';
 import { sendReceiptEmail } from '@/services/emailService';
+import { reserveStock, restoreStock } from '@/lib/stock';
 
 /**
  * Service untuk menangani transaksi Kasir Offline (Point of Sale / POS).
@@ -25,14 +26,12 @@ export class CashierService {
       variantId: item.variantId ? parseInt(item.variantId) : null,
       priceType: item.priceType,
       quantity: parseInt(item.quantity),
-      price: parseInt(item.price),
     }));
 
     for (const item of normalizedItems) {
       if (!item.productId || isNaN(item.productId)) throw new Error('ProductId tidak valid atau kosong');
       if (!item.priceType) throw new Error('PriceType tidak valid atau kosong');
       if (!item.quantity || item.quantity <= 0) throw new Error('Quantity harus lebih dari 0');
-      if (!item.price || item.price <= 0) throw new Error('Price harus lebih dari 0');
     }
 
     // 3. Mengambil data produk beserta varian harga dari database secara massal berdasarkan ID produk unik
@@ -52,6 +51,7 @@ export class CashierService {
 
     // 4. Validasi Stok Offline: memastikan stok di toko fisik mencukupi sebelum checkout
     const stockErrors: string[] = [];
+    const orderItems: { productId: number; variantId: number; priceType: string; quantity: number; price: number }[] = [];
     for (const item of normalizedItems) {
       const product = products.find(p => p.id === item.productId);
       if (!product) continue;
@@ -64,6 +64,17 @@ export class CashierService {
         stockErrors.push(`${product.name}: varian tidak ditemukan`);
         continue;
       }
+
+      if (!variant.price || variant.price <= 0) throw new Error('Price harus lebih dari 0');
+
+      // Harga selalu diambil dari database, bukan dari browser
+      orderItems.push({
+        productId: product.id,
+        variantId: variant.id,
+        priceType: variant.priceType,
+        quantity: item.quantity,
+        price: variant.price,
+      });
 
       const availableStock = variant.stockOffline ?? 0;
       if (availableStock < item.quantity) {
@@ -78,7 +89,7 @@ export class CashierService {
     }
 
     // 5. Kalkulasi (Subtotal, Diskon, Total Bayar, dan Uang Kembalian Tunai)
-    const subtotal = normalizedItems.reduce((sum: number, item: any) => sum + item.price * item.quantity, 0);
+    const subtotal = orderItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
     const discountAmount = discount && !isNaN(parseFloat(discount)) ? Math.max(0, parseFloat(discount)) : 0;
     const totalHarga = Math.max(0, subtotal - discountAmount);
 
@@ -93,71 +104,43 @@ export class CashierService {
     const isTunai = paymentMethod === 'tunai';
     const orderStatus = isTunai ? 'paid' : 'pending';
     
-    // 6. Membuat data record transaksi baru di Database menggunakan Prisma
-    const order = await prisma.order.create({
-      data: {
-        customerName,
-        customerPhone,
-        status: orderStatus,
-        totalHarga,
-        discount: discountAmount > 0 ? discountAmount : 0,
-        cashReceived: cashReceivedAmount,
-        change: changeAmount,
-        deliveryMethod: 'pickup',
-        shippingFee: 0,
-        paymentMethod: paymentMethod || 'tunai',
-        items: {
-          create: normalizedItems.map((item: any) => {
-            const product = products.find(p => p.id === item.productId);
-            const variant = item.variantId 
-              ? product?.variants.find(v => v.id === item.variantId)
-              : product?.variants.find(v => v.priceType === item.priceType);
+    // 6. Memotong stok dan mencatat transaksi dalam satu transaksi database (batal semua jika stok keburu habis)
+    const order = await prisma.$transaction(async (tx) => {
+      await reserveStock(tx, orderItems);
 
-            return {
-              productId: item.productId,
-              variantId: variant!.id,
-              priceType: variant!.priceType,
-              quantity: item.quantity,
-              price: item.price,
-            };
-          }),
+      return tx.order.create({
+        data: {
+          customerName,
+          customerPhone,
+          status: orderStatus,
+          totalHarga,
+          discount: discountAmount > 0 ? discountAmount : 0,
+          cashReceived: cashReceivedAmount,
+          change: changeAmount,
+          deliveryMethod: 'pickup',
+          shippingFee: 0,
+          paymentMethod: paymentMethod || 'tunai',
+          items: { create: orderItems },
         },
-      },
-      include: {
-        items: {
-          include: {
-            product: {
-              include: {
-                category: true,
-                variants: true,
+        include: {
+          items: {
+            include: {
+              product: {
+                include: {
+                  category: true,
+                  variants: true,
+                },
               },
+              variant: true,
             },
-            variant: true,
           },
         },
-      },
+      });
     });
 
     let updatedOrder = order;
 
-    // 7. Mengurangi stok secara real-time di database untuk barang yang dibeli (stok bersatu)
-    for (const item of order.items) {
-      if (!item.variantId) continue;
-      try {
-        await prisma.productVariant.update({
-          where: { id: item.variantId },
-          data: {
-            stockOffline: { decrement: item.quantity },
-            stockOnline: { decrement: item.quantity },
-          },
-        });
-        console.log(`📦 Kasir stok reserved: variant ${item.variantId} dikurangi ${item.quantity}`);
-      } catch (error: any) {
-        console.error(`Failed to reduce stock for variant ${item.variantId}:`, error);
-      }
-    }
-
-    // 8. Mengintegrasikan ke Payment Gateway (Pakasir) jika memilih pembayaran Non-Tunai / Digital
+    // 7. Mengintegrasikan ke Payment Gateway (Pakasir) jika memilih pembayaran Non-Tunai / Digital
     if (!isTunai) {
       try {
         // Membuat transaksi pembayaran baru di server Pakasir
@@ -200,27 +183,18 @@ export class CashierService {
         });
       } catch (pakasirErr: any) {
         // ROLLBACK STOK: Jika integrasi Pakasir gagal, membatalkan pesanan dan mengembalikan stok toko
-        for (const item of order.items) {
-          if (!item.variantId) continue;
-          await prisma.productVariant.update({
-            where: { id: item.variantId },
-            data: {
-              stockOffline: { increment: item.quantity },
-              stockOnline: { increment: item.quantity },
-            },
-          });
-          console.log(`↩️ Kasir stok restored: variant ${item.variantId} dikembalikan ${item.quantity}`);
-        }
-        // Menghapus pesanan gagal dari DB agar data bersih
-        await prisma.order.delete({ where: { id: order.id } });
+        await prisma.$transaction(async (tx) => {
+          await restoreStock(tx, order.items);
+          await tx.order.delete({ where: { id: order.id } });
+        });
         throw new Error(pakasirErr?.message || 'Gagal membuat transaksi Pakasir');
       }
     }
 
-    // 9. Mengirimkan event real-time via Pusher agar monitor transaksi kasir langsung memperbarui data di client browser
+    // 8. Mengirimkan event real-time via Pusher agar monitor transaksi kasir langsung memperbarui data di client browser
     await triggerOrderEvent('order-created', updatedOrder);
 
-    // 10. Mengirimkan bukti pembayaran / lunas via Gmail jika pembayaran tunai (langsung lunas)
+    // 9. Mengirimkan bukti pembayaran / lunas via Gmail jika pembayaran tunai (langsung lunas)
     if (isTunai) {
       (async () => {
         try {

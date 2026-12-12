@@ -7,6 +7,8 @@ import {
   sendReceiptEmail 
 } from '@/services/emailService';
 import { pakasirService } from '@/services/pakasirService';
+import { reserveStock, restoreStock } from '@/lib/stock';
+import { DeliveryService } from './DeliveryService';
 
 /**
  * Service untuk memproses logika bisnis transaksi pesanan (Order).
@@ -14,6 +16,8 @@ import { pakasirService } from '@/services/pakasirService';
  * penanganan pembatalan otomatis order expired (checkExpiredOrders), dan pengiriman notifikasi WhatsApp.
  */
 export class OrderService {
+  private deliveryService = new DeliveryService();
+
   /**
    * Mengambil semua daftar pesanan milik customer tertentu.
    * Melakukan normalisasi data (formatting ISOString, default type, dll.) agar siap dikonsumsi di frontend.
@@ -354,13 +358,10 @@ export class OrderService {
       userId,
       items,
       deliveryMethod,
-      shippingFee,
       paymentMethod,
       shippingAddress,
       shippingLat,
       shippingLng,
-      shippingDistance,
-      shippingZone,
       shippingNotes,
     } = data;
 
@@ -373,6 +374,19 @@ export class OrderService {
     if (deliveryMethod === 'delivery' && paymentMethod === 'tunai') {
       throw new Error('Pesanan antar wajib menggunakan pembayaran non-tunai');
     }
+
+    if (items.some((item: any) => !Number.isInteger(Number(item.quantity)) || Number(item.quantity) <= 0)) {
+      throw new Error('Jumlah barang tidak valid');
+    }
+
+    // Ongkir, jarak, dan zona dihitung ulang di server. Nilai yang dikirim browser bisa diubah pembeli.
+    const shipping = deliveryMethod === 'delivery'
+      ? this.deliveryService.calculateShippingFee(
+          typeof shippingLat === 'number' ? shippingLat : NaN,
+          typeof shippingLng === 'number' ? shippingLng : NaN
+        )
+      : null;
+    const shippingFee = shipping?.shippingFee ?? null;
 
     // 2. Mengambil data produk & varian harga untuk pengecekan stok
     const productIds = items.map((item: any) => parseInt(item.productId));
@@ -387,8 +401,10 @@ export class OrderService {
       throw new Error('Produk tidak ditemukan');
     }
 
-    // 3. Validasi Stok Online: memastikan stok online mencukupi untuk setiap produk yang dipesan
+    // 3. Validasi Stok Online: memberi pesan lengkap jika stok jelas kurang.
+    // Ini hanya pengecekan awal; penentu akhirnya adalah reserveStock di dalam transaksi (langkah 6).
     const stockErrors: string[] = [];
+    const orderItems: { productId: number; variantId: number; priceType: string; quantity: number; price: number }[] = [];
     for (const item of items) {
       const product = products.find(p => p.id === Number(item.productId));
       if (!product) {
@@ -408,6 +424,19 @@ export class OrderService {
         continue;
       }
 
+      if (!variant.price || variant.price <= 0) {
+        throw new Error('Harga produk belum tersedia');
+      }
+
+      // Harga selalu diambil dari database, bukan dari browser
+      orderItems.push({
+        productId: product.id,
+        variantId: variant.id,
+        priceType: variant.priceType,
+        quantity: Number(item.quantity),
+        price: variant.price,
+      });
+
       const availableStock = variant.stockOffline ?? variant.stockOnline ?? 0;
       if (availableStock < Number(item.quantity)) {
         stockErrors.push(`${product.name} (${variant.priceType}): stok tersedia ${availableStock}, diminta ${item.quantity}`);
@@ -421,7 +450,7 @@ export class OrderService {
     }
 
     // 4. Menghitung total harga (harga item + ongkir)
-    const totalHarga = items.reduce((sum: number, item: any) => sum + Number(item.price) * Number(item.quantity), 0) + (Number(shippingFee) || 0);
+    const totalHarga = orderItems.reduce((sum, item) => sum + item.price * item.quantity, 0) + (shippingFee ?? 0);
 
     // 5. Menetapkan batas waktu pembayaran (Expired Time)
     // Tunai diberikan waktu 1 jam (karena harus ke kasir/COD), non-tunai (digital) diberikan waktu 15 menit
@@ -440,68 +469,40 @@ export class OrderService {
       expiredAt.setMinutes(expiredAt.getMinutes() + 15);
     }
 
-    // 6. Mencatat pesanan baru ini ke Database menggunakan Prisma
-    const order = await prisma.order.create({
-      data: {
-        customerName,
-        customerPhone,
-        userId: userId ? Number(userId) : null,
-        totalHarga,
-        deliveryMethod: deliveryMethod || null,
-        shippingFee: shippingFee ? Number(shippingFee) : null,
-        shippingAddress: shippingAddress || null,
-        shippingLat: typeof shippingLat === 'number' ? shippingLat : null,
-        shippingLng: typeof shippingLng === 'number' ? shippingLng : null,
-        shippingDistance: typeof shippingDistance === 'number' ? shippingDistance : null,
-        shippingZone: typeof shippingZone === 'number' ? shippingZone : null,
-        shippingNotes: shippingNotes || null,
-        paymentMethod: paymentMethod || 'tunai',
-        expiredAt,
-        items: {
-          create: items.map((item: any) => {
-            const product = products.find(p => p.id === Number(item.productId));
-            const variant = item.variantId 
-              ? product?.variants.find((v: any) => v.id === Number(item.variantId))
-              : product?.variants.find((v: any) => v.priceType === item.priceType);
+    // 6. Memotong stok dan mencatat pesanan dalam satu transaksi database.
+    // Jika stok salah satu barang keburu habis, semuanya batal: tidak ada pesanan atau stok yang setengah jadi.
+    const order = await prisma.$transaction(async (tx) => {
+      await reserveStock(tx, orderItems);
 
-            if (!product || !variant) {
-              throw new Error(`Produk atau varian tidak valid: ${item.productId}`);
-            }
-
-            return {
-              productId: Number(item.productId),
-              variantId: variant.id,
-              priceType: variant.priceType,
-              quantity: Number(item.quantity),
-              price: Number(item.price),
-            };
-          }),
+      return tx.order.create({
+        data: {
+          customerName,
+          customerPhone,
+          userId: userId ? Number(userId) : null,
+          totalHarga,
+          deliveryMethod: deliveryMethod || null,
+          shippingFee,
+          shippingAddress: shippingAddress || null,
+          shippingLat: typeof shippingLat === 'number' ? shippingLat : null,
+          shippingLng: typeof shippingLng === 'number' ? shippingLng : null,
+          shippingDistance: shipping?.distanceKm ?? null,
+          shippingZone: shipping?.zone ?? null,
+          shippingNotes: shippingNotes || null,
+          paymentMethod: paymentMethod || 'tunai',
+          expiredAt,
+          items: { create: orderItems },
         },
-      },
-      include: {
-        items: {
-          include: { product: true },
+        include: {
+          items: {
+            include: { product: true },
+          },
         },
-      },
+      });
     });
 
     let updatedOrder = order;
 
-    // 7. Mengurangi stok (Reserve Stock): langsung memotong stok di database agar barang tidak dibeli orang lain
-    for (const item of order.items) {
-      if (item.variantId) {
-        await prisma.productVariant.update({
-          where: { id: item.variantId },
-          data: {
-            stockOnline: { decrement: item.quantity },
-            stockOffline: { decrement: item.quantity },
-          },
-        });
-        console.log(`📦 Stok reserved: variant ${item.variantId} dikurangi ${item.quantity}`);
-      }
-    }
-
-    // 8. Membuat transaksi pembayaran non-tunai di Pakasir
+    // 7. Membuat transaksi pembayaran non-tunai di Pakasir
     if (paymentMethod && paymentMethod !== 'tunai') {
       try {
         const pakasirRes = await pakasirService.createTransaction(paymentMethod, {
@@ -533,31 +534,22 @@ export class OrderService {
       } catch (pakasirErr: any) {
         // ROLLBACK STOK: Jika integrasi Pakasir gagal, mengembalikan stok dan menghapus pesanan gagal tersebut
         console.error('Pakasir error during checkout:', pakasirErr);
-        for (const item of order.items) {
-          if (item.variantId) {
-            await prisma.productVariant.update({
-              where: { id: item.variantId },
-              data: {
-                stockOnline: { increment: item.quantity },
-                stockOffline: { increment: item.quantity },
-              },
-            });
-            console.log(`↩️ Stok restored: variant ${item.variantId} dikembalikan ${item.quantity}`);
-          }
-        }
-        await prisma.order.delete({ where: { id: order.id } });
+        await prisma.$transaction(async (tx) => {
+          await restoreStock(tx, order.items);
+          await tx.order.delete({ where: { id: order.id } });
+        });
         throw new Error('Gagal membuat transaksi pembayaran');
       }
     }
 
-    // 9. Mengirimkan event real-time ke web dashboard  via Pusher
+    // 8. Mengirimkan event real-time ke web dashboard  via Pusher
     try {
       await triggerOrderEvent('order-created', updatedOrder);
     } catch (error) {
       console.error('Pusher error:', error);
     }
 
-    // 10. Mengirimkan notifikasi pesanan baru secara asinkron via Gmail ke Pelanggan
+    // 9. Mengirimkan notifikasi pesanan baru secara asinkron via Gmail ke Pelanggan
     (async () => {
       try {
         let recipientEmail: string | null = null;
@@ -623,18 +615,15 @@ export class OrderService {
 
     // 1. ROLLBACK STOK jika pesanan dibatalkan (cancelled) saat masih berstatus pending
     if (status === 'cancelled' && existingOrder.status === 'pending') {
-      for (const item of existingOrder.items) {
-        if (item.variantId) {
-          await prisma.productVariant.update({
-            where: { id: item.variantId },
-            data: {
-              stockOnline: { increment: item.quantity },
-              stockOffline: { increment: item.quantity },
-            },
-          });
-          console.log(`↩️ Cancel: stok variant ${item.variantId} dikembalikan ${item.quantity}`);
-        }
-      }
+      // Status diubah dengan syarat "masih pending", jadi pembatalan ganda atau yang berbarengan dengan
+      // pengecekan expired hanya mengembalikan stok satu kali.
+      await prisma.$transaction(async (tx) => {
+        const { count } = await tx.order.updateMany({
+          where: { id, status: 'pending' },
+          data: { status: 'cancelled' },
+        });
+        if (count === 1) await restoreStock(tx, existingOrder.items);
+      });
 
       // Memanggil API Pakasir untuk membatalkan transaksi digital secara resmi
       if (existingOrder.paymentMethod && existingOrder.paymentMethod !== 'tunai') {
@@ -811,28 +800,19 @@ export class OrderService {
     });
 
     for (const order of expiredOrders) {
-      // 2. Mengembalikan stok barang (Rollback Stock):
-      // Karena pesanan kadaluarsa/tidak dibayar, mengembalikan stok agar bisa dibeli orang lain lagi
-      for (const item of order.items) {
-        if (item.variantId) {
-          await prisma.productVariant.update({
-            where: { id: item.variantId },
-            data: {
-              stockOnline: { increment: item.quantity },
-              stockOffline: { increment: item.quantity },
-            },
-          });
-          console.log(`↩️ Expired: stok variant ${item.variantId} dikembalikan ${item.quantity}`);
-        }
-      }
-
-      // 3. Mengupdate status pesanan di database menjadi 'expired'
-      await prisma.order.update({
-        where: { id: order.id },
-        data: { status: 'expired' },
+      // 2. Mengubah status menjadi 'expired' dan mengembalikan stok dalam satu transaksi.
+      // Syarat "masih pending" mencegah stok dikembalikan dua kali jika pengecekan ini berjalan bersamaan.
+      const claimed = await prisma.$transaction(async (tx) => {
+        const { count } = await tx.order.updateMany({
+          where: { id: order.id, status: 'pending', expiredAt: { lte: now } },
+          data: { status: 'expired' },
+        });
+        if (count === 1) await restoreStock(tx, order.items);
+        return count === 1;
       });
+      if (!claimed) continue;
 
-      // 4. Membatalkan transaksi/tagihan di server Pakasir secara asinkron
+      // 3. Membatalkan transaksi/tagihan di server Pakasir secara asinkron
       if (order.paymentMethod && order.paymentMethod !== 'tunai') {
         try {
           await pakasirService.cancelTransaction({
@@ -845,7 +825,7 @@ export class OrderService {
         }
       }
       
-      // 5. Mengirimkan update status real-time via Pusher ke Admin
+      // 4. Mengirimkan update status real-time via Pusher ke Admin
       try {
         await triggerOrderEvent('order-updated', {
           ...order,

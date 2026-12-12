@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { randomInt } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { generateToken } from '@/lib/auth';
 import { sendOtpEmail } from '@/services/emailService';
@@ -71,7 +72,7 @@ export class AuthService {
    * Menghasilkan kode OTP 6-digit acak secara matematis.
    */
   private generateOtpCode(): string {
-    return Math.floor(100000 + Math.random() * 900000).toString();
+    return randomInt(100000, 1000000).toString();
   }
 
   /**
@@ -117,9 +118,12 @@ export class AuthService {
       if (!existingUser) {
         throw new Error('Email atau nomor akun tidak terdaftar');
       }
-      if (!targetEmail && existingUser.email) {
-        targetEmail = existingUser.email;
+      // OTP hanya boleh dikirim ke email milik akun itu sendiri. Alamat dari request diabaikan,
+      // karena siapa pun bisa mengisinya dengan emailnya sendiri lalu mengambil alih akun orang lain.
+      if (!existingUser.email) {
+        throw new Error('Akun ini belum memiliki email. Hubungi admin untuk reset password.');
       }
+      targetEmail = existingUser.email;
     }
 
     if (!targetEmail) {

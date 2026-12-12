@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { pakasirService } from '@/services/pakasirService';
 import { verifyToken } from '@/lib/auth';
+import { reserveStock, restoreStock } from '@/lib/stock';
 
 // Endpoint to create a new Pakasir transaction for expired/pending digital payments
 export async function POST(
@@ -82,30 +83,28 @@ export async function POST(
       );
     }
 
-    // Validate stock availability before creating new transaction
-    const stockErrors: string[] = [];
-    for (const item of order.items) {
-      let variant = item.variant;
+    const expiredAt = new Date();
+    expiredAt.setMinutes(expiredAt.getMinutes() + 15);
 
-      if (!variant) {
-        variant = item.product.variants.find(v => v.priceType === item.priceType) || null;
-        if (!variant) {
-          stockErrors.push(`${item.product.name}: varian "${item.priceType}" tidak ditemukan`);
-          continue;
-        }
+    // Stok pesanan expired sudah dikembalikan, jadi harus dipotong lagi sebelum tagihan baru dibuat.
+    // Pesanan pending masih memegang stoknya, jadi tidak perlu dicek ulang.
+    const wasExpired = order.status === 'expired';
+    if (wasExpired) {
+      const claimed = await prisma.$transaction(async (tx) => {
+        const { count } = await tx.order.updateMany({
+          where: { id: orderId, status: 'expired' },
+          data: { status: 'pending', expiredAt },
+        });
+        if (count === 1) await reserveStock(tx, order.items);
+        return count === 1;
+      });
+
+      if (!claimed) {
+        return NextResponse.json(
+          { error: 'Pesanan sedang diproses, silakan muat ulang halaman' },
+          { status: 409 }
+        );
       }
-
-      const availableStock = variant.stockOffline ?? variant.stockOnline ?? 0;
-      if (availableStock < item.quantity) {
-        stockErrors.push(`${item.product.name} (${variant.priceType}): stok tersedia ${availableStock}, diminta ${item.quantity}`);
-      }
-    }
-
-    if (stockErrors.length > 0) {
-      return NextResponse.json(
-        { error: 'Stok tidak mencukupi', details: stockErrors },
-        { status: 400 }
-      );
     }
 
     // Try to cancel old Pakasir transaction first (ignore errors)
@@ -118,64 +117,64 @@ export async function POST(
       console.log(`ℹ️ Could not cancel old transaction for order ${order.id}:`, cancelErr);
     }
 
-    // Create new Pakasir transaction
-    const pakasirRes = await pakasirService.createTransaction(order.paymentMethod, {
-      order_id: `INV-${order.id}`,
-      amount: order.totalHarga,
-    });
+    let updatedOrder;
+    try {
+      // Create new Pakasir transaction
+      const pakasirRes = await pakasirService.createTransaction(order.paymentMethod, {
+        order_id: `INV-${order.id}`,
+        amount: order.totalHarga,
+      });
 
-    if (!pakasirRes?.payment?.payment_number) {
+      if (!pakasirRes?.payment?.payment_number) {
+        throw new Error('Pakasir tidak mengembalikan payment number');
+      }
+
+      const { payment_number, fee, total_payment, amount } = pakasirRes.payment;
+      const customerFee = (total_payment !== undefined && amount !== undefined) ? (total_payment - amount) : fee;
+
+      // Syarat status 'pending' mencegah pesanan yang baru saja dibayar atau dibatalkan kembali menjadi pending
+      updatedOrder = await prisma.order.update({
+        where: { id: orderId, status: 'pending' },
+        data: {
+          paymentNumber: payment_number,
+          paymentFee: customerFee,
+          expiredAt,
+        },
+        include: {
+          items: {
+            include: { product: true },
+          },
+        },
+      });
+    } catch (paymentErr) {
+      // Tagihan baru gagal dibuat: kembalikan pesanan ke 'expired' dan lepaskan lagi stoknya
+      if (wasExpired) {
+        await prisma.$transaction(async (tx) => {
+          const { count } = await tx.order.updateMany({
+            where: { id: orderId, status: 'pending' },
+            data: { status: 'expired' },
+          });
+          if (count === 1) await restoreStock(tx, order.items);
+        });
+      }
+      console.error('❌ Retry payment gateway error:', paymentErr);
       return NextResponse.json(
         { error: 'Gagal membuat transaksi pembayaran baru' },
         { status: 502 }
       );
     }
 
-    const { payment_number, fee, total_payment, amount } = pakasirRes.payment;
-    const customerFee = (total_payment !== undefined && amount !== undefined) ? (total_payment - amount) : fee;
-
-    // Re-reserve stock for expired orders (stock was returned when order expired)
-    if (order.status === 'expired') {
-      for (const item of order.items) {
-        if (item.variantId) {
-          await prisma.productVariant.update({
-            where: { id: item.variantId },
-            data: {
-              stockOnline: { decrement: item.quantity },
-              stockOffline: { decrement: item.quantity },
-            },
-          });
-          console.log(`📦 Retry: stok re-reserved variant ${item.variantId} dikurangi ${item.quantity}`);
-        }
-      }
-    }
-
-    const expiredAt = new Date();
-    expiredAt.setMinutes(expiredAt.getMinutes() + 15);
-
-    // Update order with new payment info and reset to pending
-    const updatedOrder = await prisma.order.update({
-      where: { id: orderId },
-      data: {
-        status: 'pending',
-        paymentNumber: payment_number,
-        paymentFee: customerFee,
-        expiredAt: expiredAt,
-      },
-      include: {
-        items: {
-          include: { product: true },
-        },
-      },
-    });
-
-    console.log(`✅ Retry payment for order ${orderId}: new payment_number=${payment_number}`);
+    console.log(`✅ Retry payment for order ${orderId}: new payment_number=${updatedOrder.paymentNumber}`);
 
     return NextResponse.json({
       message: 'Transaksi pembayaran baru berhasil dibuat',
       order: updatedOrder,
     });
   } catch (error: any) {
+    if (error.message === 'Stok tidak mencukupi') {
+      return NextResponse.json({ error: error.message, details: error.details }, { status: 400 });
+    }
+
     console.error('❌ Retry payment error:', error);
     return NextResponse.json(
       {

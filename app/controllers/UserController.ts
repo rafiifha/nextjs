@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { UserService } from '../services/UserService';
+import { getActiveUser, unauthorized } from '@/lib/access';
 
 /**
  * Controller untuk mengelola data Pengguna (User).
@@ -21,15 +22,14 @@ export class UserController {
    */
   async updateProfile(request: NextRequest) {
     try {
-      // 1. Memeriksa keberadaan JWT Token pada header Authorization untuk keamanan
-      const authHeader = request.headers.get('authorization');
-      if (!authHeader || !authHeader.startsWith('Bearer ')) {
-        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-      }
+      // 1. Memverifikasi token dan memastikan akunnya masih aktif
+      const user = await getActiveUser(request);
+      if (!user) return unauthorized();
 
       const body = await request.json();
       // 2. Memanggil service untuk memproses pembaruan data profil
-      const updatedUser = await this.userService.updateProfile(body);
+      // ID selalu dari token: pengguna hanya bisa mengubah profil dan password miliknya sendiri
+      const updatedUser = await this.userService.updateProfile({ ...body, id: user.id });
 
       return NextResponse.json(updatedUser);
     } catch (error: any) {

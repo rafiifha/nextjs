@@ -83,7 +83,7 @@ export default function ManajemenPesananPage() {
         search: s,
         status: st,
       });
-      const res = await fetch(`/api/pesanan?${params}`);
+      const res = await fetch(`/api/pesanan?${params}`, { headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` } });
       if (res.ok) {
         const data = await res.json();
         if (data.orders) {
@@ -129,7 +129,7 @@ export default function ManajemenPesananPage() {
   // Mengambil daftar kurir aktif dari API untuk keperluan penugasan pengiriman
   const fetchCouriers = async () => {
     try {
-      const res = await fetch('/api/delivery/couriers');
+      const res = await fetch('/api/delivery/couriers', { headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` } });
       if (res.ok) {
         const data = await res.json();
         setCouriers(Array.isArray(data) ? data : []);
@@ -147,7 +147,7 @@ export default function ManajemenPesananPage() {
       if (courierId) body.courierId = courierId;
       const res = await fetch(`/api/pesanan/${orderId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
         body: JSON.stringify(body),
       });
 
@@ -165,7 +165,7 @@ export default function ManajemenPesananPage() {
           search: searchQuery,
           status: statusFilter,
         });
-        const updatedRes = await fetch(`/api/pesanan?${params}`);
+        const updatedRes = await fetch(`/api/pesanan?${params}`, { headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` } });
         const updatedData = await updatedRes.json();
         const updatedOrders = updatedData.orders || updatedData;
         const updatedOrder = updatedOrders.find((o: Order) => o.id === orderId);
@@ -193,7 +193,7 @@ export default function ManajemenPesananPage() {
     try {
       const res = await fetch(`/api/pesanan/${orderId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
         body: JSON.stringify({ courierId }),
       });
       if (res.ok) {
@@ -285,7 +285,7 @@ export default function ManajemenPesananPage() {
       try {
         const res = await fetch(`/api/pesanan/${order.id}`, {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
           body: JSON.stringify({ status: newStatus }),
         });
 
@@ -297,7 +297,7 @@ export default function ManajemenPesananPage() {
             search: searchQuery,
             status: statusFilter,
           });
-          const updatedRes = await fetch(`/api/pesanan?${params}`);
+          const updatedRes = await fetch(`/api/pesanan?${params}`, { headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` } });
           const updatedData = await updatedRes.json();
           const updatedOrders = updatedData.orders || updatedData;
           const updatedOrder = updatedOrders.find((o: Order) => o.id === order.id);
@@ -305,6 +305,11 @@ export default function ManajemenPesananPage() {
             setSelectedOrder(updatedOrder);
             order = updatedOrder; // Memperbarui data untuk struk jika diperlukan
           }
+        } else {
+          const errorData = await res.json();
+          toast.error('Status pesanan gagal diperbarui', { description: errorData.error });
+          setActionLoading(null);
+          return;
         }
       } catch (error) {
         console.error('Error updating status:', error);

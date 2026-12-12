@@ -42,8 +42,8 @@ export default function PengirimanPage() {
   const fetchData = async () => {
     try {
       const [orderRes, courierRes] = await Promise.all([
-        fetch('/api/delivery'),
-        fetch('/api/delivery/couriers'),
+        fetch('/api/delivery', { headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` } }),
+        fetch('/api/delivery/couriers', { headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` } }),
       ]);
       if (orderRes.ok) setOrders(await orderRes.json());
       if (courierRes.ok) setCouriers(await courierRes.json());
@@ -69,7 +69,7 @@ export default function PengirimanPage() {
     try {
       const res = await fetch(`/api/pesanan/${orderId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
         body: JSON.stringify({
           status,
           ...(courierId && { courierId: Number(courierId) }),

@@ -74,6 +74,7 @@ export default function KasirPage() {
     try {
       const res = await fetch(`/api/pesanan/${orderId}/pay`, {
         method: 'POST',
+        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` },
       });
       if (res.ok) {
         const data = await res.json();
@@ -116,7 +117,8 @@ export default function KasirPage() {
       try {
         // Melakukan request GET ke server untuk status pesanan
         const res = await fetch(`/api/pesanan/${digitalPaymentData.orderId}?t=${Date.now()}`, {
-          cache: 'no-store'
+          cache: 'no-store',
+          headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
         });
         if (res.ok && isSubscribed) {
           const data = await res.json();
@@ -537,7 +539,7 @@ export default function KasirPage() {
       // Mengirim data pesanan kasir ke endpoint API /api/kasir (POST)
       const response = await fetch('/api/kasir', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
         body: JSON.stringify({
           customerName,
           customerPhone,
@@ -614,6 +616,7 @@ export default function KasirPage() {
       // Jika pembayaran non-tunai (QRIS/VA): tampilkan modal pembayaran digital
       if (paymentMethod !== 'tunai') {
         toast.success('Berhasil', { description: 'Pesanan berhasil dibuat! Silakan bayar.' });
+        setSubmitting(false);
         setDigitalPaymentData({
           orderId: data.id,
           customerName: data.customerName,
@@ -1081,7 +1084,8 @@ export default function KasirPage() {
                       onClick={async () => {
                         try {
                           const res = await fetch(`/api/pesanan/${digitalPaymentData.orderId}?t=${Date.now()}`, {
-                            cache: 'no-store'
+                            cache: 'no-store',
+                            headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
                           });
                           if (res.ok) {
                             const data = await res.json();
